@@ -27,6 +27,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let cy; // Cytoscape instance
     let currentlyEditingPersonId = null;
     let currentFileName = null; // Track the currently loaded file name
+    let loadVersion = 0;
     let isDirty = false; // Track unsaved changes
 
     // --- Indexes (rebuilt after data load/mutation) ---
@@ -171,6 +172,22 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    function detachPersonNotes(person) {
+        const previous = new Set(person.noteRefs || []);
+        person.noteRefs = [];
+        const shared = new Set();
+        for (const records of [familyData.people, familyData.families, familyData.events, familyData.places, familyData.sources]) {
+            for (const record of records) {
+                for (const ref of record.noteRefs || []) {
+                    if (previous.has(ref)) shared.add(ref);
+                }
+            }
+        }
+        const notes = new Map(familyData.notes.filter(note => previous.has(note.id)).map(note => [note.id, note]));
+        familyData.notes = familyData.notes.filter(note => !previous.has(note.id) || shared.has(note.id));
+        return { notes, shared };
+    }
+
     /** Delete the currently-editing person and all their references. */
     function handleDeletePerson() {
         if (!currentlyEditingPersonId) return;
@@ -195,12 +212,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // Remove all events referencing this person
         familyData.events = familyData.events.filter(ev => ev.personRef !== pid);
 
-        // Remove notes referenced only by this person
-        const noteRefs = person.noteRefs || [];
-        noteRefs.forEach(ref => {
-            const idx = familyData.notes.findIndex(n => n.id === ref);
-            if (idx !== -1) familyData.notes.splice(idx, 1);
-        });
+        detachPersonNotes(person);
 
         // Remove the person record itself
         familyData.people = familyData.people.filter(p => p.id !== pid);
@@ -328,34 +340,33 @@ document.addEventListener('DOMContentLoaded', () => {
     function handleFileLoad(event) {
         const file = event.target.files[0];
         if (!file) return;
+        const version = ++loadVersion;
+        fileInput.value = '';
 
         // --- #7  File size guard (5 MB) ---
         const MAX_FILE_SIZE = 5 * 1024 * 1024;
         if (file.size > MAX_FILE_SIZE) {
             alert(t('fileTooLarge', { size: (file.size / 1024 / 1024).toFixed(1) }));
-            fileInput.value = '';
             return;
         }
 
-        currentFileName = file.name; // Store the loaded file name
         const reader = new FileReader();
         reader.onload = (e) => {
+            if (version !== loadVersion) return;
             try {
                 const data = JSON.parse(e.target.result);
                 // Basic validation (check if essential arrays exist)
                 if (data && Array.isArray(data.people) && Array.isArray(data.families)) {
-                    familyData = data;
-                    // Ensure all top-level arrays exist if missing in file
-                    familyData.events = familyData.events || [];
-                    familyData.places = familyData.places || [];
-                    familyData.sources = familyData.sources || [];
-                    familyData.notes = familyData.notes || [];
-                    familyData.meta = familyData.meta || {};
+                    for (const key of ['events', 'places', 'sources', 'notes']) {
+                        data[key] ??= [];
+                        if (!Array.isArray(data[key])) throw new Error(t('invalidJsonFormat'));
+                    }
+                    data.meta ??= {};
 
                     // --- #6  Duplicate ID detection ---
                     const warnings = [];
-                    const dupPeople = findDuplicateIds(familyData.people);
-                    const dupFamilies = findDuplicateIds(familyData.families);
+                    const dupPeople = findDuplicateIds(data.people);
+                    const dupFamilies = findDuplicateIds(data.families);
                     if (dupPeople.length > 0) {
                         warnings.push(`Duplicate person IDs: ${dupPeople.join(', ')}`);
                     }
@@ -364,22 +375,33 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
 
                     // --- #5  Referential integrity ---
-                    const integrityIssues = repairDanglingRefs(familyData);
+                    const integrityIssues = repairDanglingRefs(data);
                     if (integrityIssues > 0) {
                         warnings.push(`Removed ${integrityIssues} dangling reference(s)`);
                     }
 
+                    if (isDirty && !confirm(t('discardForLoad'))) return;
+                    const previous = familyData;
+                    familyData = data;
+                    try {
+                        rebuildIndexes();
+                        initializeCytoscape();
+                    } catch (error) {
+                        familyData = previous;
+                        rebuildIndexes();
+                        initializeCytoscape();
+                        throw error;
+                    }
+                    currentFileName = file.name;
+                    undoStack.length = 0;
                     if (warnings.length > 0) {
                         console.warn('Data issues found on load:', warnings);
                         alert(t('dataLoadedWarnings') + '\n• ' + warnings.join('\n• '));
                     }
 
-                    console.log("Family data loaded:", familyData);
-                    rebuildIndexes();
-                    initializeCytoscape();
                     clearSearchResults();
                     hideEditForm();
-                    isDirty = false; // Fresh load, no unsaved changes
+                    isDirty = integrityIssues > 0;
                 } else {
                     alert(t('invalidJsonFormat'));
                 }
@@ -389,6 +411,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         };
         reader.onerror = () => {
+            if (version !== loadVersion) return;
             alert(t('errorReadingFile', { error: reader.error }));
         };
         reader.readAsText(file);
@@ -518,9 +541,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (!personId) return;
 
-        // Snapshot for undo before any mutation
-        pushUndo();
-
         // Collect all names
         const names = [{
             type: nameTypeSelect.value,
@@ -545,8 +565,19 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
+        const selectedParentFamily = parentFamilySelect.value;
+        const spouseFamilyItems = spouseFamiliesContainer.querySelectorAll('.spouse-family-item');
+        const pendingSpouseFamily = spouseFamilySelect.value;
+        const selectedSpouses = new Set(Array.from(spouseFamilyItems, item => item.dataset.familyId));
+        if (pendingSpouseFamily) selectedSpouses.add(pendingSpouseFamily);
+        if (selectedParentFamily && selectedSpouses.has(selectedParentFamily)) {
+            editStatus.textContent = t('familyRoleConflict');
+            editStatus.style.color = 'red';
+            return;
+        }
+
+        pushUndo();
         let person = findPerson(personId);
-        let isNewPerson = false;
 
         if (!person) {
             person = {
@@ -559,41 +590,28 @@ document.addEventListener('DOMContentLoaded', () => {
                 noteRefs: []
             };
             familyData.people.push(person);
-            isNewPerson = true;
         }
 
         // Update person's names
         person.names = names.filter(name => name.given || name.surname); // Only keep names with content
         person.gender = gender;
 
-        // Handle family relationships
-        const selectedParentFamily = parentFamilySelect.value;
-
-        // Update parent family relationship
-        if (selectedParentFamily) {
-            const parentFamily = findFamily(selectedParentFamily);
-            if (parentFamily) {
-                // Remove person from any existing parent families
-                familyData.families.forEach(f => {
-                    f.children = (f.children || []).filter(id => id !== person.id);
-                });
-                
-                // Add to new parent family
-                parentFamily.children = parentFamily.children || [];
-                if (!parentFamily.children.includes(person.id)) {
-                    parentFamily.children.push(person.id);
+        if (selectedParentFamily !== (person.familiesAsChild?.[0] || '')) {
+            for (const family of familyData.families) {
+                if (family.id === selectedParentFamily) {
+                    family.children ??= [];
+                    if (!family.children.includes(person.id)) family.children.push(person.id);
+                } else if (family.children?.includes(person.id)) {
+                    family.children = family.children.filter(id => id !== person.id);
                 }
-                person.familiesAsChild = [selectedParentFamily];
             }
+            person.familiesAsChild = selectedParentFamily ? [selectedParentFamily] : [];
         }
 
-        // Handle spouse family relationships (multiple marriages)
-        const spouseFamilyItems = spouseFamiliesContainer.querySelectorAll('.spouse-family-item');
         const newSpouseFamilyIds = [];
 
-        // Remove person from ALL existing spouse families first
         familyData.families.forEach(f => {
-            if (f.partners) {
+            if (f.partners && !selectedSpouses.has(f.id)) {
                 f.partners = f.partners.filter(id => id !== person.id);
             }
         });
@@ -626,7 +644,6 @@ document.addEventListener('DOMContentLoaded', () => {
         });
 
         // Also process the dropdown if user selected something but didn't click "Add"
-        const pendingSpouseFamily = spouseFamilySelect.value;
         if (pendingSpouseFamily) {
             if (pendingSpouseFamily === 'new') {
                 const familyId = generateId('f');
@@ -654,26 +671,27 @@ document.addEventListener('DOMContentLoaded', () => {
         person.familiesAsSpouse = newSpouseFamilyIds;
 
         // Handle notes
-        const oldNoteRefs = person.noteRefs || [];
-        // Remove old note objects that were referenced by this person
-        oldNoteRefs.forEach(ref => {
-            const idx = familyData.notes.findIndex(n => n.id === ref);
-            if (idx !== -1) familyData.notes.splice(idx, 1);
-        });
-        person.noteRefs = [];
+        const { notes, shared } = detachPersonNotes(person);
         const noteElements = notesContainer.querySelectorAll('.note-item');
         noteElements.forEach(noteEl => {
             const noteText = noteEl.querySelector('.note-text').value.trim();
             if (noteText) {
-                const noteId = noteEl.dataset.noteId || generateId('n');
-                familyData.notes.push({ id: noteId, text: noteText });
+                const original = notes.get(noteEl.dataset.noteId);
+                if (original && shared.has(original.id) && original.text === noteText) {
+                    person.noteRefs.push(original.id);
+                    return;
+                }
+                const noteId = original && !shared.has(original.id) ? original.id : generateId('n');
+                familyData.notes.push({ ...original, id: noteId, text: noteText });
                 person.noteRefs.push(noteId);
             }
         });
 
         // Handle events
-        // First, remove all existing events for this person
+        const originalEvents = new Map((eventsByPerson.get(person.id) || []).map(event => [event.id, event]));
         familyData.events = familyData.events.filter(event => event.personRef !== person.id);
+        const otherEventIds = new Set(familyData.events.map(event => event.id));
+        person.eventRefs = (person.eventRefs || []).filter(id => otherEventIds.has(id));
         
         // Collect and add new/updated events
         const eventElements = eventsContainer.querySelectorAll('.event-item');
@@ -686,35 +704,32 @@ document.addEventListener('DOMContentLoaded', () => {
             const eventDateQualifier = eventElement.querySelector('.event-date-qualifier').value;
             const eventPlace = eventElement.querySelector('.event-place').value.trim();
 
-            // Only add event if it has at least a type and date or place
-            if (eventType && (eventDate || eventPlace)) {
+            const original = originalEvents.get(eventId);
+            if (eventType && (eventDate || eventPlace || original)) {
                 const event = {
+                    ...original,
                     id: eventId,
                     type: eventType,
                     personRef: person.id,
                     date: eventDate ? {
+                        ...original?.date,
                         value: eventDate,
                         qualifier: eventDateQualifier
                     } : undefined,
                     placeRef: eventPlace || undefined
                 };
                 familyData.events.push(event);
+                person.eventRefs.push(eventId);
             }
         });
-
-        // Rebuild indexes after mutation
-        rebuildIndexes();
 
         // Remove families left with no partners and no children
         cleanupOrphanedFamilies();
         rebuildIndexes();
 
         // Update Cytoscape graph
+        initializeCytoscape();
         if (cy) {
-            // Instead of just updating the node, reinitialize the entire graph
-            // to show new relationships
-            initializeCytoscape();
-            
             // After reinitializing, select and center on the current person
             const node = cy.getElementById(personId);
             if (node) {
@@ -726,13 +741,10 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
 
+        displayPersonDetails(personId);
         editStatus.textContent = t('changesSaved');
         editStatus.style.color = 'green';
         isDirty = true; // Mark as having unsaved changes
-        detailsPanel.querySelector('h2').textContent = t('detailsEdit') + ': ' + personGivenNameInput.value + ' ' + personSurnameInput.value; // Update panel title
-
-        // Optionally hide form after a short delay
-        // setTimeout(hideEditForm, 1500);
     }
 
 
@@ -1083,6 +1095,8 @@ document.addEventListener('DOMContentLoaded', () => {
         // Clear the file input and current file name
         fileInput.value = '';
         currentFileName = null;
+        loadVersion++;
+        undoStack.length = 0;
 
         rebuildIndexes();
 
